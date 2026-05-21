@@ -139,7 +139,9 @@ Window > Package Manager > Unity Registry
 ### 2.5 安装输入系统
 
 1. `Edit > Project Settings > Player > Other Settings > Active Input Handling`
-2. 选择 **Both** (同时支持新旧输入系统，方便过渡)
+2. 设置为 **Both** (值为 `2`)，同时支持新旧输入系统
+
+> **验证**: 打开 `ProjectSettings/ProjectSettings.asset`，搜索 `activeInputHandler`，确认值为 `2`。如为 `0`（仅旧输入系统），代码中使用的新 Input System API 将无法工作。
 
 ### 2.6 创建推荐的文件夹结构
 
@@ -162,7 +164,7 @@ Assets/
 ├── GameLogic/                 # 脚本 (已存在)
 │   ├── Core/                  # 核心系统
 │   │   ├── GameManager.cs
-│   │   ├── NetworkManager.cs
+│   │   ├── CustomNetworkManager.cs
 │   │   ├── EventBus.cs
 │   │   └── SceneLoader.cs
 │   ├── Gameplay/              # 游戏玩法
@@ -208,9 +210,10 @@ Assets/
 
 创建 `AppMain.unity` 场景，作为游戏的入口。这个场景负责:
 
-1. 初始化网络管理器
-2. 加载持久化系统 (事件总线、配置管理器)
-3. 跳转到主菜单
+1. 初始化全局服务 (DontDestroyOnLoad)
+2. 跳转到主菜单
+
+> **场景加载方式**: AppMain → MainMenu 时网络尚未启动，使用普通的 `SceneManager.LoadScene()`。但从 MainMenu → GameLevel 时必须使用 `SceneLoader.LoadSceneNetwork()`（封装了 NGO 的 `NetworkManager.SceneManager.LoadScene()`），保证所有客户端场景同步。
 
 **具体步骤**:
 
@@ -232,7 +235,7 @@ public class AppMain : MonoBehaviour
         // 初始化全局服务
         DontDestroyOnLoad(gameObject);
 
-        // 加载主菜单
+        // 加载主菜单（此时网络尚未启动，使用普通场景加载）
         SceneManager.LoadScene(_mainMenuScene);
     }
 }
@@ -240,43 +243,112 @@ public class AppMain : MonoBehaviour
 
 4. 将 `AppMain.unity` 设置到 `Build Settings > Scenes In Build` 的索引 0
 
-### 3.2 事件总线 (EventBus)
+### 3.2 事件通信机制
 
-为了避免各系统间的强耦合，需要一个全局事件总线。
+本项目使用**网络上下文感知的事件总线**，分为两层:
+
+| 层 | API | 触发条件 | 用途 |
+|----|-----|----------|------|
+| Server 事件层 | `PublishServer` / `SubscribeServer` | `IsServer == true` | GameMode、EnemyAI、点位等服务器逻辑通信 |
+| Client 事件层 | `PublishClient` / `SubscribeClient` | `IsClient == true` | UI 弹窗、HUD 更新等客户端表现 |
+
+#### 为什么不用纯静态 EventBus？
+
+Host 模式下 Server 和 Client 共享同一进程。普通静态 EventBus 的 `Publish()` 会同时触发 Server 和 Client 两侧的订阅者，导致逻辑重复执行。通过在 `PublishServer`/`PublishClient` 内部加 `IsServer`/`IsClient` 守卫，确保每条事件只在正确的上下文中触发一次。
+
+#### 跨网络通知: ClientRpc
+
+需要通知远程客户端的消息（如游戏结束、复活位置）仍使用 NGO RPC。ClientRpc 到达客户端后，可以在内部调用 `EventBus.PublishClient` 触发本地 UI 响应。
+
+#### 事件流程图
+
+```
+┌───────────────────── Server 层 (EventBus.PublishServer) ─────────────────────┐
+│                                                                              │
+│  GameManager ──GameStateChangedEvent──► EnemySpawnManager                    │
+│                                                                              │
+│  PlayerHealth ──PlayerDeathEvent──────► EventBus ──► GameMode                 │
+│                                                                              │
+│  EnemyAI ──────EnemyDeathEvent────────► EventBus ──► GameMode                 │
+│                                                                              │
+│  CapturePoint ─PointCapturedEvent─────► EventBus ──► GameMode                 │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+                                    │
+                            (ClientRpc 跨网络)
+                                    │
+                                    ▼
+┌───────────────────── Client 层 (EventBus.PublishClient) ─────────────────────┐
+│                                                                              │
+│  GameManager.GameOverClientRpc() ──GameOverEvent──► GameOverPanel             │
+│                                                                              │
+│  GameMode.RespawnClientRpc() ────RespawnEvent───► (如需 HUD 更新)              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
 
 ```csharp
 // GameLogic/Core/EventBus.cs
 using System;
 using System.Collections.Generic;
+using Unity.Netcode;
 
 public static class EventBus
 {
-    private static Dictionary<Type, Delegate> _events = new();
+    private static Dictionary<Type, Delegate> _serverEvents = new();
+    private static Dictionary<Type, Delegate> _clientEvents = new();
 
-    public static void Subscribe<T>(Action<T> handler) where T : struct
+    // ==================== Server 层 ====================
+
+    public static void SubscribeServer<T>(Action<T> handler) where T : struct
     {
         var type = typeof(T);
-        if (_events.ContainsKey(type))
-            _events[type] = Delegate.Combine(_events[type], handler);
-        else
-            _events[type] = handler;
+        _serverEvents[type] = Delegate.Combine(
+            _serverEvents.GetValueOrDefault(type), handler);
     }
 
-    public static void Unsubscribe<T>(Action<T> handler) where T : struct
+    public static void UnsubscribeServer<T>(Action<T> handler) where T : struct
     {
         var type = typeof(T);
-        if (_events.ContainsKey(type))
-            _events[type] = Delegate.Remove(_events[type], handler);
+        _serverEvents[type] = Delegate.Remove(
+            _serverEvents.GetValueOrDefault(type), handler);
     }
 
-    public static void Publish<T>(T eventData) where T : struct
+    /// <summary>仅在 IsServer 时触发，非 Server 环境下静默忽略</summary>
+    public static void PublishServer<T>(T eventData) where T : struct
+    {
+        if (!NetworkManager.Singleton.IsServer) return;
+        if (_serverEvents.TryGetValue(typeof(T), out var del))
+            (del as Action<T>)?.Invoke(eventData);
+    }
+
+    // ==================== Client 层 ====================
+
+    public static void SubscribeClient<T>(Action<T> handler) where T : struct
     {
         var type = typeof(T);
-        if (_events.TryGetValue(type, out var del))
+        _clientEvents[type] = Delegate.Combine(
+            _clientEvents.GetValueOrDefault(type), handler);
+    }
+
+    public static void UnsubscribeClient<T>(Action<T> handler) where T : struct
+    {
+        var type = typeof(T);
+        _clientEvents[type] = Delegate.Remove(
+            _clientEvents.GetValueOrDefault(type), handler);
+    }
+
+    /// <summary>仅在 IsClient 时触发，非 Client 环境下静默忽略</summary>
+    public static void PublishClient<T>(T eventData) where T : struct
+    {
+        if (!NetworkManager.Singleton.IsClient) return;
+        if (_clientEvents.TryGetValue(typeof(T), out var del))
             (del as Action<T>)?.Invoke(eventData);
     }
 }
 ```
+
+> **使用原则**: Server 层组件通过 `SubscribeServer` 订阅业务事件；Client 层 UI 通过 `SubscribeClient` 订阅表现事件。跨网络消息走 NGO RPC，到达后在 RPC 回调中调用 `PublishClient` 触发本地 UI。
 
 ### 3.3 游戏管理器 (GameManager)
 
@@ -288,6 +360,8 @@ public static class EventBus
 
 ```csharp
 // GameLogic/Core/GameManager.cs
+using System.Collections;
+using Unity.Netcode;
 using UnityEngine;
 
 public enum GameState
@@ -310,8 +384,22 @@ public class GameManager : NetworkBehaviour
 
     private void Awake()
     {
-        if (Instance != null) { Destroy(gameObject); return; }
+        if (Instance != null) { GetComponent<NetworkObject>().Despawn(); return; }
         Instance = this;
+    }
+
+    public override void OnNetworkSpawn()
+    {
+        _currentState.OnValueChanged += OnStateChanged;
+    }
+
+    private void OnStateChanged(GameState oldState, GameState newState)
+    {
+        EventBus.PublishServer(new GameStateChangedEvent
+        {
+            OldState = oldState,
+            NewState = newState
+        });
     }
 
     [ServerRpc(RequireOwnership = false)]
@@ -330,8 +418,20 @@ public class GameManager : NetworkBehaviour
     public void EndGame()
     {
         _currentState.Value = GameState.GameOver;
-        EventBus.Publish(new GameOverEvent());
+        GameOverClientRpc();
     }
+
+    [ClientRpc]
+    private void GameOverClientRpc()
+    {
+        EventBus.PublishClient(new GameOverEvent());
+    }
+}
+
+public struct GameStateChangedEvent
+{
+    public GameState OldState;
+    public GameState NewState;
 }
 
 public struct GameOverEvent { }
@@ -341,11 +441,13 @@ public struct GameOverEvent { }
 
 ```csharp
 // GameLogic/Core/SceneLoader.cs
+using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
 public static class SceneLoader
 {
+    /// <summary>同步加载场景（仅用于网络未启动前的场景跳转，如 AppMain→MainMenu）</summary>
     public static void LoadScene(string sceneName)
     {
         SceneManager.LoadScene(sceneName);
@@ -354,6 +456,12 @@ public static class SceneLoader
     public static AsyncOperation LoadSceneAsync(string sceneName)
     {
         return SceneManager.LoadSceneAsync(sceneName);
+    }
+
+    /// <summary>通过 NGO 加载场景（联网后必须使用此方法，保证所有客户端场景同步）</summary>
+    public static void LoadSceneNetwork(string sceneName)
+    {
+        NetworkManager.Singleton.SceneManager.LoadScene(sceneName, LoadSceneMode.Single);
     }
 }
 ```
@@ -559,7 +667,7 @@ public class PlayerHealth : NetworkBehaviour
 
         if (_currentHealth.Value <= 0)
         {
-            EventBus.Publish(new PlayerDeathEvent
+            EventBus.PublishServer(new PlayerDeathEvent
             {
                 VictimId = OwnerClientId,
                 AttackerId = attackerId
@@ -575,84 +683,23 @@ public struct PlayerDeathEvent
 }
 ```
 
-### 4.2 玩家复活系统 (占点模式)
+### 4.2 玩家复活系统
+
+玩家的死亡与复活由 **GameMode** 统一管理（详情见 §7.3）。`PlayerHealth` 中检测到死亡后，通过 `EventBus.PublishServer` 发布 `PlayerDeathEvent`，GameMode 订阅该事件并处理复活逻辑。
 
 ```csharp
-// GameLogic/Gameplay/Player/PlayerRespawnManager.cs
-using System.Collections.Generic;
-using UnityEngine;
-
-public class PlayerRespawnManager : NetworkBehaviour
+// PlayerHealth.TakeDamageServerRpc 中:
+if (_currentHealth.Value <= 0)
 {
-    [SerializeField] private float _respawnDelay = 5f;
-
-    // 记录每个友方点位是否已被用于复活
-    private Dictionary<ulong, bool> _pointRespawnUsed = new();
-
-    public override void OnNetworkSpawn()
+    EventBus.PublishServer(new PlayerDeathEvent
     {
-        EventBus.Subscribe<PlayerDeathEvent>(OnPlayerDeath);
-    }
-
-    private void OnPlayerDeath(PlayerDeathEvent evt)
-    {
-        if (!IsServer) return;
-
-        StartCoroutine(RespawnRoutine(evt.VictimId));
-    }
-
-    private IEnumerator RespawnRoutine(ulong playerId)
-    {
-        yield return new WaitForSeconds(_respawnDelay);
-
-        // 找一个可用的友方点位
-        var respawnPoint = FindAvailableRespawnPoint();
-        if (respawnPoint != null)
-        {
-            // 标记该点位已使用
-            _pointRespawnUsed[respawnPoint.NetworkObjectId] = true;
-
-            // 通知客户端复活
-            RespawnPlayerClientRpc(playerId, respawnPoint.transform.position);
-        }
-        else
-        {
-            // 没有可用复活点, 游戏结束
-            GetComponent<GameManager>().EndGame();
-        }
-    }
-
-    [ClientRpc]
-    private void RespawnPlayerClientRpc(ulong playerId, Vector3 position)
-    {
-        var player = NetworkManager.Singleton.SpawnManager
-            .GetPlayerNetworkObject(playerId);
-        if (player != null)
-        {
-            player.transform.position = position;
-            player.GetComponent<PlayerHealth>().ResetHealth();
-        }
-    }
-
-    private CapturePoint FindAvailableRespawnPoint()
-    {
-        foreach (var point in FindObjectsOfType<CapturePoint>())
-        {
-            if (point.CurrentOwner == PointOwner.Friendly
-                && !_pointRespawnUsed.ContainsKey(point.NetworkObjectId))
-            {
-                return point;
-            }
-        }
-        return null;
-    }
-
-    public override void OnNetworkDespawn()
-    {
-        EventBus.Unsubscribe<PlayerDeathEvent>(OnPlayerDeath);
-    }
+        VictimId = OwnerClientId,
+        AttackerId = attackerId
+    });
 }
 ```
+
+GameMode 收到 `PlayerDeathEvent` 后: 记录击杀数据 → 等待复活时间 → 找可用复活点 → `ClientRpc` 通知客户端复活。
 
 ---
 
@@ -799,7 +846,14 @@ public class Bullet : NetworkBehaviour
         _damage = damage;
         _ownerId = ownerId;
         GetComponent<Rigidbody>().velocity = direction * _speed;
-        Destroy(gameObject, _lifetime);
+        StartCoroutine(AutoDespawn());
+    }
+
+    private IEnumerator AutoDespawn()
+    {
+        yield return new WaitForSeconds(_lifetime);
+        if (IsServer)
+            GetComponent<NetworkObject>().Despawn();
     }
 
     private void OnTriggerEnter(Collider other)
@@ -812,7 +866,7 @@ public class Bullet : NetworkBehaviour
             damageable.TakeDamage(_damage, _ownerId);
         }
 
-        Destroy(gameObject);
+        GetComponent<NetworkObject>().Despawn();
     }
 }
 ```
@@ -1016,7 +1070,7 @@ public class EnemyAI : NetworkBehaviour, IDamageable
         {
             _lastAttackTime = Time.time;
             var damageable = _target.GetComponent<IDamageable>();
-            damageable?.TakeDamage(_data.AttackDamage, OwnerClientId);
+            damageable?.TakeDamage(_data.AttackDamage, ulong.MaxValue); // MaxValue 表示环境/AI 伤害
         }
     }
 
@@ -1028,14 +1082,21 @@ public class EnemyAI : NetworkBehaviour, IDamageable
         if (_currentHealth.Value <= 0)
         {
             _state.Value = EnemyState.Death;
-            EventBus.Publish(new EnemyDeathEvent
+            EventBus.PublishServer(new EnemyDeathEvent
             {
                 EnemyId = NetworkObjectId,
                 KillerId = attackerId,
                 ScoreValue = _data.ScoreValue
             });
-            Destroy(gameObject, 3f); // 给死亡动画/特效时间
+            StartCoroutine(DeathCleanup());
         }
+    }
+
+    private IEnumerator DeathCleanup()
+    {
+        yield return new WaitForSeconds(3f);
+        if (IsServer)
+            GetComponent<NetworkObject>().Despawn();
     }
 }
 
@@ -1075,13 +1136,19 @@ public class EnemySpawnManager : NetworkBehaviour
     public override void OnNetworkSpawn()
     {
         if (IsServer)
-            EventBus.Subscribe<GameStateChangedEvent>(OnGameStateChanged);
+            EventBus.SubscribeServer<GameStateChangedEvent>(OnGameStateChanged);
     }
 
     private void OnGameStateChanged(GameStateChangedEvent evt)
     {
         if (evt.NewState == GameState.Playing)
             StartCoroutine(SpawnRoutine());
+    }
+
+    public override void OnNetworkDespawn()
+    {
+        if (IsServer)
+            EventBus.UnsubscribeServer<GameStateChangedEvent>(OnGameStateChanged);
     }
 
     private IEnumerator SpawnRoutine()
@@ -1116,8 +1183,13 @@ public class EnemySpawnManager : NetworkBehaviour
 
 点位有三种状态: 中立 (Neutral) → 敌对 (Enemy) → 友方 (Friendly)
 
+**占领机制**: 使用 OnTriggerEnter/Exit 维护"圈内玩家集合"，Server 端定时轮询计算占点进度。相比 OnTriggerStay，此方案不依赖 FixedUpdate 频率，进度计算更稳定。
+
 ```csharp
 // GameLogic/Gameplay/Point/CapturePoint.cs
+using System.Collections;
+using System.Collections.Generic;
+using Unity.Netcode;
 using UnityEngine;
 
 public enum PointOwner { Neutral, Enemy, Friendly }
@@ -1127,11 +1199,13 @@ public class CapturePoint : NetworkBehaviour
     [SerializeField] private float _switchInterval = 30f;   // 状态切换间隔
     [SerializeField] private float _captureTime = 3f;        // 占领需要的时间
     [SerializeField] private float _captureRadius = 5f;
+    [SerializeField] private float _pollInterval = 0.25f;    // 轮询间隔
 
     private NetworkVariable<PointOwner> _owner = new(PointOwner.Neutral);
     private NetworkVariable<float> _captureProgress = new(0f);
 
-    // 记录正在占领的玩家及其进度
+    // OnTriggerEnter/Exit 维护圈内玩家集合
+    private HashSet<ulong> _playersInRange = new();
     private Dictionary<ulong, float> _capturingPlayers = new();
 
     public PointOwner CurrentOwner => _owner.Value;
@@ -1140,67 +1214,84 @@ public class CapturePoint : NetworkBehaviour
     public override void OnNetworkSpawn()
     {
         if (IsServer)
+        {
             StartCoroutine(PointSwitchRoutine());
+            StartCoroutine(CapturePollRoutine());
+        }
     }
 
-    /// <summary>
-    /// 服务器定时切换中立↔敌对
-    /// </summary>
+    /// <summary>定时切换中立↔敌对（友方点位不自动切换）</summary>
     private IEnumerator PointSwitchRoutine()
     {
         while (true)
         {
             yield return new WaitForSeconds(_switchInterval);
 
-            // 只有非友方点位才自动切换
-            if (_owner.Value == PointOwner.Friendly)
-                yield return null;
-            else if (_owner.Value == PointOwner.Neutral)
+            if (_owner.Value == PointOwner.Neutral)
                 _owner.Value = PointOwner.Enemy;
-            else
+            else if (_owner.Value == PointOwner.Enemy)
                 _owner.Value = PointOwner.Neutral;
+            // Friendly 点位不自动切换
         }
     }
 
-    private void OnTriggerStay(Collider other)
+    /// <summary>定时轮询占点进度</summary>
+    private IEnumerator CapturePollRoutine()
+    {
+        var wait = new WaitForSeconds(_pollInterval);
+        while (true)
+        {
+            yield return wait;
+
+            if (_owner.Value == PointOwner.Friendly)
+                continue;
+
+            float totalProgress = 0f;
+            foreach (var playerId in _playersInRange)
+            {
+                if (!_capturingPlayers.ContainsKey(playerId))
+                    _capturingPlayers[playerId] = 0f;
+                _capturingPlayers[playerId] += _pollInterval;
+                totalProgress = Mathf.Max(totalProgress, _capturingPlayers[playerId]);
+            }
+
+            if (totalProgress >= _captureTime)
+            {
+                _owner.Value = PointOwner.Friendly;
+                _captureProgress.Value = 1f;
+                _capturingPlayers.Clear();
+
+                EventBus.PublishServer(new PointCapturedEvent
+                {
+                    PointId = NetworkObjectId
+                });
+            }
+            else
+            {
+                _captureProgress.Value = totalProgress / _captureTime;
+            }
+        }
+    }
+
+    private void OnTriggerEnter(Collider other)
     {
         if (!IsServer) return;
 
-        var player = other.GetComponent<NetworkObject>();
-        if (player == null) return;
-
-        // 如果点位是友方，不需要占领
-        if (_owner.Value == PointOwner.Friendly) return;
-
-        var playerId = player.OwnerClientId;
-        if (_capturingPlayers.ContainsKey(playerId))
-        {
-            _capturingPlayers[playerId] += Time.deltaTime;
-        }
-        else
-        {
-            _capturingPlayers[playerId] = Time.deltaTime;
-        }
-
-        // 检查是否达到占领时间
-        if (_capturingPlayers[playerId] >= _captureTime)
-        {
-            _owner.Value = PointOwner.Friendly;
-            _captureProgress.Value = 1f;
-            _capturingPlayers.Clear();
-            EventBus.Publish(new PointCapturedEvent { PointId = NetworkObjectId });
-        }
-        else
-        {
-            _captureProgress.Value = _capturingPlayers[playerId] / _captureTime;
-        }
+        var netObj = other.GetComponent<NetworkObject>();
+        if (netObj != null)
+            _playersInRange.Add(netObj.OwnerClientId);
     }
 
     private void OnTriggerExit(Collider other)
     {
-        var player = other.GetComponent<NetworkObject>();
-        if (player != null)
-            _capturingPlayers.Remove(player.OwnerClientId);
+        if (!IsServer) return;
+
+        var netObj = other.GetComponent<NetworkObject>();
+        if (netObj != null)
+        {
+            _playersInRange.Remove(netObj.OwnerClientId);
+            _capturingPlayers.Remove(netObj.OwnerClientId);
+        }
     }
 }
 
@@ -1219,12 +1310,12 @@ public abstract class GameModeBase : NetworkBehaviour
 
     public abstract void StartGame();
     public abstract void EndGame(string reason);
-    public abstract void OnPlayerKilled(ulong victimId, ulong attackerId);
-    public abstract void OnEnemyKilled(ulong enemyId, ulong killerId);
 }
 ```
 
 ### 7.3 占点模式实现
+
+此模式为唯一的复活逻辑管理者。玩家死亡后由 GameMode 统一处理复活。
 
 ```csharp
 // GameLogic/Gameplay/GameMode/CapturePointMode.cs
@@ -1235,8 +1326,47 @@ public class CapturePointMode : GameModeBase
 
     private Dictionary<ulong, int> _playerKills = new();
     private Dictionary<ulong, int> _playerDeaths = new();
-    private Dictionary<ulong, bool> _respawnUsed; // pointId -> used
+    private Dictionary<ulong, bool> _respawnUsed;
     private float _gameStartTime;
+
+    public override void OnNetworkSpawn()
+    {
+        if (!IsServer) return;
+
+        EventBus.SubscribeServer<PlayerDeathEvent>(OnPlayerDeath);
+        EventBus.SubscribeServer<EnemyDeathEvent>(OnEnemyDeath);
+        EventBus.SubscribeServer<PointCapturedEvent>(OnPointCaptured);
+    }
+
+    public override void OnNetworkDespawn()
+    {
+        if (!IsServer) return;
+
+        EventBus.UnsubscribeServer<PlayerDeathEvent>(OnPlayerDeath);
+        EventBus.UnsubscribeServer<EnemyDeathEvent>(OnEnemyDeath);
+        EventBus.UnsubscribeServer<PointCapturedEvent>(OnPointCaptured);
+    }
+
+    private void OnPlayerDeath(PlayerDeathEvent evt)
+    {
+        if (!_playerDeaths.ContainsKey(evt.VictimId))
+            _playerDeaths[evt.VictimId] = 0;
+        _playerDeaths[evt.VictimId]++;
+
+        StartCoroutine(TryRespawnPlayer(evt.VictimId));
+    }
+
+    private void OnEnemyDeath(EnemyDeathEvent evt)
+    {
+        if (!_playerKills.ContainsKey(evt.KillerId))
+            _playerKills[evt.KillerId] = 0;
+        _playerKills[evt.KillerId]++;
+    }
+
+    private void OnPointCaptured(PointCapturedEvent evt)
+    {
+        _respawnUsed.Remove(evt.PointId);
+    }
 
     public override void StartGame()
     {
@@ -1254,7 +1384,6 @@ public class CapturePointMode : GameModeBase
     {
         if (!_isGameActive || !IsServer) return;
 
-        // 检查所有点位是否都被占领
         bool allCaptured = true;
         foreach (var point in _points)
         {
@@ -1266,28 +1395,13 @@ public class CapturePointMode : GameModeBase
         }
 
         if (allCaptured)
-        {
             EndGame("所有点位已占领");
-        }
-    }
-
-    public override void OnPlayerKilled(ulong victimId, ulong attackerId)
-    {
-        // 记录击杀/死亡
-        if (!_playerDeaths.ContainsKey(victimId))
-            _playerDeaths[victimId] = 0;
-        _playerDeaths[victimId]++;
-
-        // 敌方击杀玩家
-        // 尝试复活
-        StartCoroutine(TryRespawnPlayer(victimId));
     }
 
     private IEnumerator TryRespawnPlayer(ulong playerId)
     {
         yield return new WaitForSeconds(_respawnDelay);
 
-        // 随机找一个未使用过的友方点位
         var availablePoints = new List<CapturePoint>();
         foreach (var point in _points)
         {
@@ -1307,27 +1421,12 @@ public class CapturePointMode : GameModeBase
         var respawnPoint = availablePoints[Random.Range(0, availablePoints.Count)];
         _respawnUsed[respawnPoint.NetworkObjectId] = true;
 
-        // 触发复活
         var playerObj = NetworkManager.Singleton.SpawnManager
             .GetPlayerNetworkObject(playerId);
         playerObj.transform.position = respawnPoint.transform.position;
         playerObj.GetComponent<PlayerHealth>().ResetHealthServerRpc();
     }
 
-    public override void OnEnemyKilled(ulong enemyId, ulong killerId)
-    {
-        if (!_playerKills.ContainsKey(killerId))
-            _playerKills[killerId] = 0;
-        _playerKills[killerId]++;
-    }
-
-    // 游戏结束时计算排名
-    private void CalculateRanking()
-    {
-        // 1. 先按是否存活排序
-        // 2. 再按击杀数排序
-        // 3. 最后按时间排序
-    }
 }
 ```
 
@@ -1337,8 +1436,43 @@ public class CapturePointMode : GameModeBase
 // GameLogic/Gameplay/GameMode/ScoreMode.cs
 public class ScoreMode : GameModeBase
 {
+    [SerializeField] private float _respawnDelay = 5f;
+    [SerializeField] private Transform _defaultSpawnPoint;
+
     private NetworkVariable<float> _remainingTime = new();
     private Dictionary<ulong, int> _playerScores = new();
+
+    public override void OnNetworkSpawn()
+    {
+        if (!IsServer) return;
+
+        EventBus.SubscribeServer<PlayerDeathEvent>(OnPlayerDeath);
+        EventBus.SubscribeServer<EnemyDeathEvent>(OnEnemyDeath);
+    }
+
+    public override void OnNetworkDespawn()
+    {
+        if (!IsServer) return;
+
+        EventBus.UnsubscribeServer<PlayerDeathEvent>(OnPlayerDeath);
+        EventBus.UnsubscribeServer<EnemyDeathEvent>(OnEnemyDeath);
+    }
+
+    private void OnPlayerDeath(PlayerDeathEvent evt)
+    {
+        if (!_playerScores.ContainsKey(evt.VictimId))
+            _playerScores[evt.VictimId] = 0;
+        _playerScores[evt.VictimId] = Mathf.Max(0, _playerScores[evt.VictimId] - 50);
+
+        StartCoroutine(TryRespawnPlayer(evt.VictimId));
+    }
+
+    private void OnEnemyDeath(EnemyDeathEvent evt)
+    {
+        if (!_playerScores.ContainsKey(evt.KillerId))
+            _playerScores[evt.KillerId] = 0;
+        _playerScores[evt.KillerId] += 100;
+    }
 
     public override void StartGame()
     {
@@ -1362,17 +1496,16 @@ public class ScoreMode : GameModeBase
             EndGame("时间到");
     }
 
-    public override void OnPlayerKilled(ulong victimId, ulong attackerId)
+    private IEnumerator TryRespawnPlayer(ulong playerId)
     {
-        EndGame("玩家死亡");
-    }
-
-    public override void OnEnemyKilled(ulong enemyId, ulong killerId)
-    {
-        if (!_playerScores.ContainsKey(killerId))
-            _playerScores[killerId] = 0;
-
-        _playerScores[killerId] += 100;
+        yield return new WaitForSeconds(_respawnDelay);
+        var playerObj = NetworkManager.Singleton.SpawnManager
+            .GetPlayerNetworkObject(playerId);
+        if (playerObj != null)
+        {
+            playerObj.transform.position = _defaultSpawnPoint.position;
+            playerObj.GetComponent<PlayerHealth>().ResetHealthServerRpc();
+        }
     }
 
     public override void EndGame(string reason)
@@ -1574,7 +1707,7 @@ public class HUD : MonoBehaviour
 ```csharp
 // GameLogic/UI/GameOverPanel.cs
 using UnityEngine;
-using TMQ;
+using TMPro;
 
 public class GameOverPanel : MonoBehaviour
 {
@@ -1585,7 +1718,7 @@ public class GameOverPanel : MonoBehaviour
 
     private void Start()
     {
-        EventBus.Subscribe<GameOverEvent>(OnGameOver);
+        EventBus.SubscribeClient<GameOverEvent>(OnGameOver);
         _panelRoot.SetActive(false);
     }
 
@@ -1595,6 +1728,11 @@ public class GameOverPanel : MonoBehaviour
         Cursor.lockState = CursorLockMode.None;
         Cursor.visible = true;
         // 填充排名数据...
+    }
+
+    private void OnDestroy()
+    {
+        EventBus.UnsubscribeClient<GameOverEvent>(OnGameOver);
     }
 }
 ```
@@ -1738,8 +1876,8 @@ GameLogic/Core/
 ├── AppMain.cs                 # 启动引导
 ├── GameManager.cs              # 游戏状态管理 (NetworkBehaviour)
 ├── CustomNetworkManager.cs     # 网络管理器
-├── EventBus.cs                 # 事件总线 (static)
-├── SceneLoader.cs             # 场景加载器 (static)
+├── EventBus.cs                 # 事件总线 (static, Server/Client 上下文感知)
+├── SceneLoader.cs             # 场景加载器 (static, 封装 Unity + NGO 场景加载)
 └── ObjectPool.cs              # 对象池
 
 GameLogic/Gameplay/Player/
@@ -1747,7 +1885,6 @@ GameLogic/Gameplay/Player/
 ├── PlayerHealth.cs            # 玩家生命值 (NetworkBehaviour)
 ├── PlayerInventory.cs         # 武器背包 (NetworkBehaviour)
 ├── PlayerAnimator.cs          # 动画控制
-├── PlayerRespawnManager.cs    # 复活管理
 └── PlayerNetworkSetup.cs      # 网络初始化/权限设置
 
 GameLogic/Gameplay/Weapon/
@@ -1781,30 +1918,24 @@ GameLogic/UI/
 └── GameOverPanel.cs           # 结算面板
 ```
 
-### 12.2 事件类型汇总
+### 12.2 通信方式汇总
 
-```csharp
-// 游戏事件
-GameStateChangedEvent   // 游戏状态变化
-GameOverEvent           // 游戏结束
+| 层 | 事件 | 结构体 | 通信方式 |
+|----|------|--------|----------|
+| Server | 游戏状态变化 | `GameStateChangedEvent` | `EventBus.PublishServer` (GameManager → EnemySpawnManager) |
+| Server | 玩家死亡 | `PlayerDeathEvent` | `EventBus.PublishServer` (PlayerHealth → GameMode) |
+| Server | 敌人死亡 | `EnemyDeathEvent` | `EventBus.PublishServer` (EnemyAI → GameMode) |
+| Server | 点位被占领 | `PointCapturedEvent` | `EventBus.PublishServer` (CapturePoint → GameMode) |
+| Client | 游戏结束 | `GameOverEvent` | `ClientRpc` → `EventBus.PublishClient` (GameManager → UI) |
+| Client | 玩家复活 | — | `ClientRpc` (GameMode → 指定客户端) |
+| Client | 射击/命中特效 | — | `ClientRpc` (WeaponBase → 所有客户端) |
 
-// 玩家事件
-PlayerDeathEvent        // 玩家死亡
-PlayerRespawnEvent      // 玩家复活
-
-// 战斗事件
-EnemyDeathEvent         // 敌人死亡
-DamageEvent             // 造成伤害
-
-// 点位事件
-PointCapturedEvent      // 点位被占领
-PointStateChangedEvent  // 点位状态变化
-```
+> **两层 EventBus + NGO RPC 的分工**: Server 层事件通过 `EventBus.PublishServer` 在服务器组件间解耦通信；跨网络消息走 NGO RPC；RPC 到达客户端后在回调中通过 `EventBus.PublishClient` 触发本地 UI 响应。
 
 ### 12.3 推荐的开发顺序
 
 ```
-Week 1:  Phase 0 + Phase 1  → URP配置, AppMain, EventBus, GameManager
+Week 1:  Phase 0 + Phase 1  → URP配置, AppMain, EventBus, GameManager, SceneLoader
 Week 2:  Phase 2            → 玩家控制器, 摄像机, 生命值
 Week 3:  Phase 3            → 武器系统, 射击/换弹, 子弹
 Week 4:  Phase 4            → 敌人AI, 生成器

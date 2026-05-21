@@ -1,5 +1,5 @@
 // Desc: 游戏状态管理器
-// Func : 管理 Waiting/Countdown/Playing/GameOver 四阶段游戏状态机，通过 NetworkVariable 在 Host 和 Client 间同步状态
+// Func : 管理 Waiting/Countdown/Playing/GameOver 四阶段游戏状态机，通过 NetworkVariable + ClientRpc 在 Host 和 Client 间同步状态和事件
 // Time: 2026-05-04
 
 using System.Collections;
@@ -26,12 +26,26 @@ public class GameManager : NetworkBehaviour
 
     private void Awake()
     {
-        if (Instance != null) 
-        { 
-            Destroy(gameObject); 
-            return; 
+        if (Instance != null)
+        {
+            GetComponent<NetworkObject>().Despawn();
+            return;
         }
         Instance = this;
+    }
+
+    public override void OnNetworkSpawn()
+    {
+        _currentState.OnValueChanged += OnStateChanged;
+    }
+
+    private void OnStateChanged(GameState oldState, GameState newState)
+    {
+        EventBus.PublishServer(new GameStateChangedEvent
+        {
+            OldState = oldState,
+            NewState = newState
+        });
     }
 
     [ServerRpc(RequireOwnership = false)]
@@ -50,11 +64,24 @@ public class GameManager : NetworkBehaviour
     public void EndGame()
     {
         _currentState.Value = GameState.GameOver;
-        EventBus.Publish(new GameOverEvent());
+        // 通过 ClientRpc 通知所有客户端游戏结束（UI 弹窗等）
+        GameOverClientRpc();
     }
+
+    [ClientRpc]
+    private void GameOverClientRpc()
+    {
+        EventBus.PublishClient(new GameOverEvent());
+    }
+}
+
+public struct GameStateChangedEvent
+{
+    public GameState OldState;
+    public GameState NewState;
 }
 
 public struct GameOverEvent
 {
-    
+
 }
